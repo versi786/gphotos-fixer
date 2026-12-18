@@ -32,7 +32,8 @@ def _print_banner() -> None:
 
 def _print_summary(stats: Stats, source_count: int, dry_run: bool) -> None:
     output_count = stats.copied + stats.renamed
-    missing = source_count - output_count - stats.skipped - stats.errors
+    missing = (source_count - output_count - stats.skipped
+               - stats.errors - stats.album_deduped)
 
     dry_tag = "  [DRY RUN — no files were written]\n" if dry_run else ""
 
@@ -42,6 +43,12 @@ def _print_summary(stats: Stats, source_count: int, dry_run: bool) -> None:
     print(f"  📥 Source files       : {source_count}")
     print(f"  ✓  Copied             : {stats.copied}")
     print(f"  =  Skipped (duplicate): {stats.skipped}")
+    if stats.motion_skipped:
+        print(f"  -  Motion companions skipped: {stats.motion_skipped}")
+    if stats.live_skipped:
+        print(f"  -  Live Photo videos skipped: {stats.live_skipped}")
+    if stats.album_deduped:
+        print(f"  -  Album duplicates skipped: {stats.album_deduped}")
     print(f"  ~  Renamed (conflict) : {stats.renamed}")
     print(f"  ?  No date found      : {stats.no_date}  → unknown_date/")
     print(f"  ⚠  Suspicious date    : {stats.suspicious}  → suspicious_date/")
@@ -138,6 +145,21 @@ Examples:
         ),
     )
     parser.add_argument(
+        "--skip-live-videos", action="store_true",
+        help=(
+            "Skip .mp4/.mov/.m4v files that share a filename with a still in "
+            "the same folder (iPhone Live Photo style exports)."
+        ),
+    )
+    parser.add_argument(
+        "--dedup-global", action="store_true",
+        help=(
+            "Albums take priority: process album folders first, then skip any "
+            "dated-folder file whose content is already in an album. Identical "
+            "files in two albums are also copied only once. Takeout mode only."
+        ),
+    )
+    parser.add_argument(
         "--quiet", "-q", action="store_true",
         help="Suppress per-file output; only show the summary.",
     )
@@ -176,8 +198,17 @@ Examples:
     print("\n🔍 Scanning source folder…")
     # In Takeout mode a top-level Trash folder is skipped on purpose, so it
     # must not count towards the totals. --flat processes everything.
-    source_count, source_bytes, trashed = scan_media(input_dir, skip_trash=not args.flat)
+    source_count, source_bytes, trashed, motion_skipped, live_skipped = scan_media(
+        input_dir, skip_trash=not args.flat,
+        skip_live_videos=args.skip_live_videos,
+    )
     print(f"   Found {source_count} media file(s) ({fmt_bytes(source_bytes)}).")
+    if motion_skipped:
+        print(f"   Skipped {motion_skipped} motion companion file(s) "
+              "(a matching still exists in the same folder).")
+    if live_skipped:
+        print(f"   Skipped {live_skipped} Live Photo video(s) "
+              "(a matching still exists in the same folder).")
     if trashed:
         print(f"   Skipped {trashed} file(s) in the Trash folder. To organize them too,")
         print("   run again with --flat and --input pointing at that Trash folder.")
@@ -201,6 +232,7 @@ Examples:
                 verbose=not args.quiet,
                 virtual_seen=virtual_seen,
                 progress=progress,
+                skip_live_videos=args.skip_live_videos,
             )
         _print_summary(total, source_count, dry_run=args.dry_run)
         return
@@ -235,34 +267,39 @@ Examples:
     # detection matches what a real run would produce, even across
     # different year/album folders.
     virtual_seen: dict = {} if args.dry_run else None
+    # With --dedup-global, album content is indexed first so identical files
+    # in the dated folders can be skipped.
+    dedup_hashes: dict[int, set[str]] | None = {} if args.dedup_global else None
+
+    year_tasks = [(year_folders[y], None) for y in sorted(year_folders)]
+    album_dirs = (sorted(album_folders, key=lambda f: f.name)
+                  if args.dedup_global else album_folders)
+    album_tasks = [(folder, folder.name) for folder in album_dirs]
+    sections = (
+        [("album", album_tasks), ("year", year_tasks)] if args.dedup_global
+        else [("year", year_tasks), ("album", album_tasks)]
+    )
 
     with progress:
-        # Process year folders
-        print(f"── Year folders ({len(year_folders)}) ──────────────────────────────────")
-        for year, folder in sorted(year_folders.items()):
-            progress.write(f"\n📅 {folder.name}")
-            s = process_folder(
-                folder, output_dir,
-                dry_run=args.dry_run,
-                verbose=not args.quiet,
-                virtual_seen=virtual_seen,
-                progress=progress,
-            )
-            total = total + s
-
-        # Process album folders
-        progress.write(f"\n── Album folders ({len(album_folders)}) ─────────────────────────────────")
-        for folder in album_folders:
-            progress.write(f"\n📁 {folder.name}")
-            s = process_folder(
-                folder, output_dir,
-                album=folder.name,
-                dry_run=args.dry_run,
-                verbose=not args.quiet,
-                virtual_seen=virtual_seen,
-                progress=progress,
-            )
-            total = total + s
+        for kind, tasks in sections:
+            if kind == "year":
+                print(f"── Year folders ({len(tasks)}) ──────────────────────────────────")
+            else:
+                print(f"── Album folders ({len(tasks)}) ─────────────────────────────────")
+            marker = "📅" if kind == "year" else "📁"
+            for folder, album in tasks:
+                progress.write(f"\n{marker} {folder.name}")
+                s = process_folder(
+                    folder, output_dir,
+                    album=album,
+                    dry_run=args.dry_run,
+                    verbose=not args.quiet,
+                    virtual_seen=virtual_seen,
+                    progress=progress,
+                    dedup_hashes=dedup_hashes,
+                    skip_live_videos=args.skip_live_videos,
+                )
+                total = total + s
 
     _print_summary(total, source_count, dry_run=args.dry_run)
 

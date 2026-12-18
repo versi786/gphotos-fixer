@@ -23,6 +23,7 @@ Google Takeout exports are a mess: inconsistently named JSON sidecars, truncated
   - Duplicate copies sharing one JSON: `lp_image (21)(1).jpeg` → `lp_image (21).jpeg.json`
 - **Windows MAX_PATH safe** — uses `os.listdir()` instead of `glob()` to avoid path truncation issues
 - **Duplicate detection** — MD5 hash check; skips identical files, renames conflicting ones
+- **Motion photo handling** — `.mp` / `.mp~2` / `.cover` components are skipped when the matching still is in the same folder; orphan components are still copied
 - **Future-date detection** — files with timestamps beyond the current year go to `suspicious_date/`
 - **Dry-run mode** — preview what would happen without writing a single byte
 - **Source/output count verification** — warns you if files are missing from the output
@@ -124,6 +125,8 @@ python -m gphotos_fixer \
 | `--input DIR` | `-i` | Google Photos folder from your Takeout export (or any photo folder in `--flat` mode) |
 | `--output DIR` | `-o` | Destination folder |
 | `--dry-run` | | Simulate without writing files |
+| `--dedup-global` | | Albums take priority: skip dated copies of photos already in an album, and identical files across albums (Takeout mode only) |
+| `--skip-live-videos` | | Skip `.mp4`/`.mov`/`.m4v` files sharing a filename with a still in the same folder |
 | `--flat` | | Treat `--input` as a plain photo folder instead of a Takeout export |
 | `--quiet` | `-q` | Only show the summary, suppress per-file output (the progress bar is still shown) |
 | `--no-progress` | | Disable the progress bar and ETA |
@@ -172,6 +175,22 @@ For each file, the following sources are tried in order:
 3. **Filename patterns** — e.g. `IMG_20230615_143022`, `2023-06-15`, `1702044110343`
 
 If none of these yield a valid date, the file is placed in `unknown_date/`.
+
+### Motion photos
+
+Google Takeout can export a still alongside a motion-photo component (`photo.jpg` + `photo.mp`, sometimes `photo.mp~2` or `photo.jpg.cover`). When the still is present in the same folder, the component is skipped so it isn't copied on its own. Matching is by base filename, so `photo.jpg.cover` is recognized as belonging to `photo.jpg`. Components without a matching still are copied normally.
+
+iPhone Live Photos can instead arrive as `photo.jpg` + `photo.mp4` (or `.mov`/`.m4v`). Those are treated as ordinary videos by default, because a real video may share a photo's name. Pass `--skip-live-videos` to skip same-folder, same-filename video pairs as well. Use `./check_takeout.sh --motion-only` to see how many of each kind your export contains.
+
+### Avoiding duplicate copies
+
+By default a photo that appears both in a `Photos from YYYY` folder and in an album is copied twice: once under `YYYY/MM/` and once under `albums/<album>/`. Pass `--dedup-global` to make albums authoritative instead:
+
+```bash
+python -m gphotos_fixer --input ... --output ... --dedup-global
+```
+
+Album folders are processed first and their content is indexed by MD5 (grouped by file size, so most dated files are never hashed). A dated file with identical content is skipped, and identical files in two albums are copied only into the first album. The source export is never modified. Skipped files are reported in the summary and do not trigger the "MISSING" warning. The flag has no effect in `--flat` mode, which has no albums.
 
 ---
 
